@@ -66,45 +66,56 @@ public class Utils {
         return WorkshopApi.manager().isPermissionGranted(PluginPermission.LIBRARY_READ);
     }
 
-    /**
-     * 上传当前正在播放的歌曲信息到 Discord
-     * 用于插件启动、Discord 重新初始化等需要立即同步状态的场景
-     */
+    // 在启动异步查询前分配序号，防止旧连接、旧歌曲的查询和封面结果覆盖最新状态。
+    private static long songRevision;
+
+    private static long nextSongRevision() {
+        synchronized (DiscordRichPresence.getInstance()) {
+            return ++songRevision;
+        }
+    }
+
+    static void syncCurrentSongAsync() {
+        long revision = nextSongRevision();
+        Thread.ofPlatform().daemon().name("Discord-CurrentSong").start(() -> uploadCurrentSong(revision));
+    }
+
     public static void uploadCurrentSong() {
+        uploadCurrentSong(nextSongRevision());
+    }
+
+    private static void uploadCurrentSong(long revision) {
         if (!isLibraryReadGranted()) {
             System.out.println("未获得曲库读取权限，跳过上传当前歌曲信息");
             return;
         }
-
         PlaybackExtensionPoint.MediaItem mediaItem = WorkshopApi.playback().getCurrentMediaItem();
-        if (mediaItem == null) {
-            System.out.println("当前没有正在播放的歌曲");
-            return;
+        if (mediaItem != null) {
+            uploadSongInfo(mediaItem, revision);
         }
-
-        uploadSongInfo(mediaItem);
     }
 
-    /**
-     * 上传指定歌曲的完整信息（歌曲信息、时长、封面）到 Discord
-     */
     public static void uploadSongInfo(PlaybackExtensionPoint.MediaItem mediaItem) {
-        DiscordRichPresence discordRichPresence = DiscordRichPresence.getInstance();
-        if (!discordRichPresence.isDiscordRunning()) {
-            return;
+        uploadSongInfo(mediaItem, nextSongRevision());
+    }
+
+    private static void uploadSongInfo(PlaybackExtensionPoint.MediaItem mediaItem, long revision) {
+        DiscordRichPresence presence = DiscordRichPresence.getInstance();
+        synchronized (presence) {
+            if (revision != songRevision || !presence.isDiscordRunning()) {
+                return;
+            }
+            presence.setListeningActivity(mediaItem.getTitle(), mediaItem.getArtist(), mediaItem.getAlbum());
         }
 
-        discordRichPresence.setListeningActivity(mediaItem.getTitle(), mediaItem.getArtist(), mediaItem.getAlbum());
-
-        long duration = resolveDurationMs(mediaItem);
-        if (duration > 0) {
-            discordRichPresence.setSongDuration(duration);
-        } else {
-            System.out.println("无法获取歌曲时长");
+        long duration = mediaItem.getDuration() > 0 ? mediaItem.getDuration() : resolveDurationMs(mediaItem);
+        synchronized (presence) {
+            if (revision != songRevision || !presence.isDiscordRunning()) {
+                return;
+            }
+            presence.setSongDuration(duration);
+            fetchCoverArt(mediaItem, presence, Config.getInstance());
         }
-
-        // 根据配置决定封面获取方式
-        fetchCoverArt(mediaItem, discordRichPresence, Config.getInstance());
     }
 
     /**
@@ -136,6 +147,10 @@ public class Utils {
     public static void fetchCoverArt(PlaybackExtensionPoint.MediaItem mediaItem, DiscordRichPresence discordRichPresence, Config config) {
         // 在调用线程先取 r2Service 快照，避免异步线程执行期间配置变更导致实例被替换后仍按旧配置走 R2 分支
         CloudflareR2Service r2ServiceSnapshot = r2Service;
+        long revision;
+        synchronized (discordRichPresence) {
+            revision = songRevision;
+        }
 
         // 在新线程中异步获取封面，避免阻塞主线程
         new Thread(() -> {
@@ -162,13 +177,10 @@ public class Utils {
                 coverUrl = CoverFetcher.fetchCoverFromKugou(mediaItem);
             }
 
-            // 更新封面
-            if (coverUrl != null) {
-                discordRichPresence.setCoverUrl(coverUrl);
-                System.out.println("封面获取成功: " + coverUrl);
-            } else {
-                discordRichPresence.setCoverUrl("app_icon");
-                System.out.println("封面获取失败，将使用默认图标");
+            synchronized (discordRichPresence) {
+                if (revision == songRevision && discordRichPresence.isDiscordRunning()) {
+                    discordRichPresence.setCoverUrl(coverUrl != null ? coverUrl : "app_icon");
+                }
             }
         }).start();
     }

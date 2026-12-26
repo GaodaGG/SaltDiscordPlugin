@@ -9,7 +9,7 @@ plugins {
 }
 
 group = 'com.gg.SaltDiscordPlugin'
-version = '0.0.7'
+version = '0.0.8'
 
 java {
     sourceCompatibility = JavaVersion.VERSION_21
@@ -42,6 +42,7 @@ dependencies {
 
     testImplementation platform('org.junit:junit-bom:5.10.0')
     testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 test {
